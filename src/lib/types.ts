@@ -35,6 +35,7 @@ export interface Property {
   createdAt: string;
   updatedAt: string;
   stats?: { upcomingStays: number; openTasks: number };
+  readiness?: PropertyReadinessInfo;
 }
 
 export interface Booking {
