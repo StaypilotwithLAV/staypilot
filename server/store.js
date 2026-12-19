@@ -2,10 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import {
+  attachCleanToTask, ensureTurnoverTasks, refreshTurnoverWindows, defaultCleanTeams,
+  atLocal, CHECKOUT_HOUR,
+} from './clean.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 const DATA_FILE = path.join(DATA_DIR, 'staypilot.json');
+export const uploadsDir = path.join(DATA_DIR, 'uploads', 'clean-photos');
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -58,6 +63,8 @@ function seed() {
   const staff = [
     { id: 'stf_1', name: 'Marina Costa', role: 'Cleaning lead' },
     { id: 'stf_2', name: 'Aisha Bello', role: 'Housekeeper' },
+    { id: 'stf_6', name: 'Sofia Almeida', role: 'Cleaning lead' },
+    { id: 'stf_7', name: 'Rui Santos', role: 'Housekeeper' },
     { id: 'stf_3', name: 'Dev Patel', role: 'Maintenance technician' },
     { id: 'stf_4', name: 'Tom Fischer', role: 'Maintenance technician' },
     { id: 'stf_5', name: 'Alex Morgan', role: 'Portfolio owner' },
@@ -240,6 +247,7 @@ function seed() {
     version: 1,
     seededAt: now,
     users, staff, properties, bookings, cleaning, maintenance, inventory, activity, settings,
+    cleanTeams: defaultCleanTeams(),
     sessions: [],
   };
 }
@@ -270,6 +278,63 @@ if (!db) {
   persist();
 }
 
+/* StayPilot Clean™ migration: teams, checklists, turnover windows and auto turnovers. */
+function migrateClean() {
+  if (!Array.isArray(db.cleanTeams) || db.cleanTeams.length === 0) db.cleanTeams = defaultCleanTeams();
+  const staffNames = new Set((db.staff || []).map((s) => s.name));
+  for (const [name, role] of [['Sofia Almeida', 'Cleaning lead'], ['Rui Santos', 'Housekeeper']]) {
+    if (!staffNames.has(name)) db.staff.push({ id: newId('stf'), name, role });
+  }
+  if (!db.settings) db.settings = {};
+  if (!db.settings.operations) db.settings.operations = {};
+  if (db.settings.operations.defaultTurnoverHours === undefined) db.settings.operations.defaultTurnoverHours = 3;
+  if (!Array.isArray(db.cleaning)) db.cleaning = [];
+
+  for (const task of db.cleaning) {
+    if (task.type === 'turnover' && task.bookingId) {
+      const b = db.bookings.find((x) => x.id === task.bookingId);
+      if (b) task.scheduledFor = atLocal(b.checkOut, CHECKOUT_HOUR, 0);
+    }
+    attachCleanToTask(db, task);
+  }
+
+  ensureTurnoverTasks(db, { seedMode: seededNow });
+
+  if (seededNow) {
+    const awaiting = db.cleaning.find((t) => t.id === 'cln_202' && t.clean && t.status !== 'done');
+    if (awaiting) {
+      const stamp = new Date(Date.now() - 45 * 60_000).toISOString();
+      for (const item of awaiting.clean.checklist) {
+        item.done = true;
+        item.doneAt = stamp;
+        item.doneBy = 'Marina Costa';
+      }
+      awaiting.status = 'in_progress';
+      awaiting.clean.readiness = 'awaiting_inspection';
+    }
+    const partial = db.cleaning.find((t) => t.id === 'cln_204' && t.clean && t.status !== 'done');
+    if (partial) {
+      const stamp = new Date(Date.now() - 30 * 60_000).toISOString();
+      const target = Math.max(1, Math.floor(partial.clean.checklist.length * 0.4));
+      partial.clean.checklist.slice(0, target).forEach((item) => {
+        item.done = true;
+        item.doneAt = stamp;
+        item.doneBy = 'Marina Costa';
+      });
+      partial.status = 'in_progress';
+      partial.clean.readiness = 'not_ready';
+    }
+  }
+
+  refreshTurnoverWindows(db);
+  db.cleanMigrated = 1;
+}
+
+if (db.cleanMigrated !== 1) {
+  migrateClean();
+  persist();
+}
+
 function persist() {
   if (!canPersist) return;
   try {
@@ -291,6 +356,8 @@ export function save() {
 
 export function resetForTests() {
   db = seed();
+  seededNow = true;
+  migrateClean();
   persist();
 }
 

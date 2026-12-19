@@ -1,5 +1,14 @@
 import { Router } from 'express';
-import { getDb, save, newId, verifyPassword, hashPassword } from './store.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getDb, save, newId, verifyPassword, hashPassword, uploadsDir } from './store.js';
+import {
+  attachCleanToTask, ensureTurnoverTasks, refreshTurnoverWindows, propertyReadiness,
+  fullClean, summarizeClean, computeProgress, passInspection, failInspection,
+  syncReadinessFromChecklist, openForWork, addPhotoToClean, removePhotoFromClean,
+  findPhoto, totalPhotos, validCleanTeam, taskOverdue, allItemsDone,
+  MAX_PHOTO_BYTES, MAX_PHOTOS_PER_TASK,
+} from './clean.js';
 import {
   createSession, destroySession, requireAuth, getSessionUser, readCookie,
   setSessionCookie, clearSessionCookie, publicUser, SESSION_COOKIE,
@@ -129,6 +138,40 @@ function propertyName(db, propertyId) {
 
 const enrich = (db, item) => ({ ...item, propertyName: item.propertyId ? propertyName(db, item.propertyId) : null });
 
+/* --------------------------- StayPilot Clean™ helpers --------------------------- */
+
+function cleanTaskView(db, task, { full = false } = {}) {
+  attachCleanToTask(db, task);
+  let team = task.teamId ? validCleanTeam(db, task.teamId) : null;
+  if (task.teamId && !team) {
+    task.teamId = null;
+    team = null;
+  }
+  return {
+    ...enrich(db, task),
+    teamId: task.teamId || null,
+    teamName: team ? team.name : null,
+    teamMembers: team ? team.members || [] : [],
+    dueAt: task.clean?.dueAt || task.scheduledFor,
+    overdue: taskOverdue(task),
+    clean: full ? fullClean(task.clean) : summarizeClean(task.clean),
+  };
+}
+
+function runTurnoverSync(db, actor) {
+  refreshTurnoverWindows(db);
+  return ensureTurnoverTasks(db, { actor });
+}
+
+function detectImageMime(buf) {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+const mimeExt = (mime) => (mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg');
+
 const PRIORITY_RANK = { urgent: 0, high: 1, medium: 2, low: 3 };
 
 /* ------------------------------- auth ------------------------------- */
@@ -246,13 +289,14 @@ router.get('/dashboard', requireAuth, (req, res) => {
 
   const cleaningOpen = db.cleaning
     .filter((t) => t.status !== 'done')
-    .map((t) => enrich(db, t))
+    .map((t) => cleanTaskView(db, t))
     .sort((a, b) => {
-      const aOver = Date.parse(a.scheduledFor) < now ? 0 : 1;
-      const bOver = Date.parse(b.scheduledFor) < now ? 0 : 1;
-      return aOver - bOver || a.scheduledFor.localeCompare(b.scheduledFor);
+      const aOver = a.overdue ? 0 : 1;
+      const bOver = b.overdue ? 0 : 1;
+      return aOver - bOver || String(a.dueAt).localeCompare(String(b.dueAt));
     });
-  const overdueCleaning = cleaningOpen.filter((t) => Date.parse(t.scheduledFor) < now);
+  const overdueCleaning = cleaningOpen.filter((t) => t.overdue);
+  const readinessList = db.properties.map((p) => propertyReadiness(db, p));
 
   const maintenanceOpen = db.maintenance
     .filter((t) => t.status !== 'resolved')
@@ -270,6 +314,11 @@ router.get('/dashboard', requireAuth, (req, res) => {
       upcomingCheckOuts: checkOuts.filter((b) => b.checkOut <= threeDays).length,
       openCleaning: cleaningOpen.length,
       overdueCleaning: overdueCleaning.length,
+      awaitingInspection: cleaningOpen.filter((t) => t.clean?.readiness === 'awaiting_inspection').length,
+      guestReadyProperties: readinessList.filter((r) => r.readiness === 'guest_ready').length,
+      notReadyProperties: readinessList.filter((r) => r.readiness === 'not_ready').length,
+      awaitingInspectionProperties: readinessList.filter((r) => r.readiness === 'awaiting_inspection').length,
+      atRiskProperties: readinessList.filter((r) => r.atRisk).length,
       openMaintenance: maintenanceOpen.length,
       urgentMaintenance: maintenanceOpen.filter((t) => t.priority === 'urgent' || t.priority === 'high').length,
       revenueThisMonth: monthBookings.reduce((sum, b) => sum + (Number(b.totalAmount) || 0), 0),
@@ -306,6 +355,7 @@ router.get('/properties', requireAuth, (req, res) => {
   const today = todayStr();
   const items = db.properties.map((p) => ({
     ...p,
+    readiness: propertyReadiness(db, p),
     stats: {
       upcomingStays: db.bookings.filter(
         (b) => b.propertyId === p.id && !['cancelled', 'checked_out'].includes(b.status) && b.checkOut >= today,
@@ -410,6 +460,7 @@ router.post('/bookings', requireAuth, (req, res) => {
   const booking = { id: newId('bkg'), ...out, guestEmail: out.guestEmail || '', notes: out.notes || '', createdAt: new Date().toISOString() };
   db.bookings.push(booking);
   logActivity('booking', `New booking — ${booking.guestName} at ${propertyName(db, booking.propertyId)}`, req.user.name);
+  runTurnoverSync(db, req.user.name);
   save();
   return res.status(201).json({ item: enrich(db, booking) });
 });
@@ -426,8 +477,18 @@ router.patch('/bookings/:id', requireAuth, (req, res) => {
 
   const statusChanged = out.status && out.status !== booking.status;
   Object.assign(booking, out);
+  if (booking.status === 'cancelled') {
+    const removable = db.cleaning.filter(
+      (t) => t.bookingId === booking.id && t.type === 'turnover' && t.status === 'todo' && computeProgress(t.clean).done === 0,
+    );
+    if (removable.length) {
+      db.cleaning = db.cleaning.filter((t) => !removable.includes(t));
+      logActivity('cleaning', `Turnover cancelled — ${booking.guestName} booking cancelled`, req.user.name);
+    }
+  }
   if (statusChanged) logActivity('booking', `Booking ${out.status.replace('_', ' ')} — ${booking.guestName} at ${propertyName(db, booking.propertyId)}`, req.user.name);
   else logActivity('booking', `Booking updated — ${booking.guestName}`, req.user.name);
+  runTurnoverSync(db, req.user.name);
   save();
   return res.json({ item: enrich(db, booking) });
 });
@@ -437,6 +498,10 @@ router.delete('/bookings/:id', requireAuth, (req, res) => {
   const booking = findById(db.bookings, req.params.id);
   if (!booking) return fail(res, 404, 'Booking not found.');
   db.bookings = db.bookings.filter((b) => b.id !== booking.id);
+  for (const t of db.cleaning) {
+    if (t.bookingId === booking.id) t.bookingId = null;
+  }
+  refreshTurnoverWindows(db);
   logActivity('booking', `Booking removed — ${booking.guestName}`, req.user.name);
   save();
   return res.json({ ok: true });
