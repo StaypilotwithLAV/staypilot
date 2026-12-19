@@ -4,6 +4,8 @@ export type BookingStatus = 'confirmed' | 'pending' | 'checked_in' | 'checked_ou
 export type BookingSource = 'direct' | 'airbnb' | 'booking_com' | 'vrbo' | 'other';
 export type CleaningType = 'turnover' | 'deep_clean' | 'mid_stay' | 'inspection';
 export type CleaningStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
+export type CleanReadiness = 'not_ready' | 'awaiting_inspection' | 'guest_ready';
+export type InspectionStatus = 'pending' | 'passed' | 'failed';
 export type MaintenanceCategory = 'plumbing' | 'electrical' | 'hvac' | 'appliance' | 'structural' | 'other';
 export type Priority = 'low' | 'medium' | 'high' | 'urgent';
 export type MaintenanceStatus = 'open' | 'scheduled' | 'in_progress' | 'resolved';
@@ -51,6 +53,75 @@ export interface Booking {
   createdAt: string;
 }
 
+export interface CleanPhoto {
+  id: string;
+  itemId?: string | null;
+  caption?: string;
+  mime?: string;
+  size?: number;
+  uploadedBy?: string;
+  uploadedAt?: string;
+}
+
+export interface CleanChecklistItem {
+  id: string;
+  zone: string;
+  zoneLabel: string;
+  area: string;
+  title: string;
+  instruction: string;
+  done: boolean;
+  doneAt: string | null;
+  doneBy: string | null;
+  photos: CleanPhoto[];
+}
+
+export interface CleanInspection {
+  status: InspectionStatus;
+  inspectedBy: string | null;
+  inspectedAt: string | null;
+  notes: string;
+}
+
+export interface CleanZoneProgress {
+  id: string;
+  label: string;
+  total: number;
+  done: number;
+}
+
+export interface CleanProgress {
+  done: number;
+  total: number;
+  remaining: number;
+  pct: number;
+  zones: CleanZoneProgress[];
+}
+
+export interface CleanSummary {
+  readiness: CleanReadiness;
+  templateVersion: number;
+  checkoutAt: string | null;
+  nextCheckInAt: string | null;
+  dueAt: string | null;
+  dueSource: 'check_in' | 'turnover_hours' | 'scheduled' | null;
+  progress: CleanProgress;
+  inspection: CleanInspection;
+  photoCount: number;
+}
+
+export interface CleanState extends CleanSummary {
+  checklist: CleanChecklistItem[];
+  photos: CleanPhoto[];
+}
+
+export interface CleanTeam {
+  id: string;
+  name: string;
+  lead: string;
+  members: string[];
+}
+
 export interface CleaningTask {
   id: string;
   propertyId: string;
@@ -59,9 +130,32 @@ export interface CleaningTask {
   type: CleaningType;
   scheduledFor: string;
   assignee: string;
+  teamId?: string | null;
+  teamName?: string | null;
+  teamMembers?: string[];
   status: CleaningStatus;
   notes: string;
   createdAt: string;
+  dueAt?: string;
+  overdue?: boolean;
+  clean?: CleanSummary;
+}
+
+export interface CleaningTaskDetail extends Omit<CleaningTask, 'clean'> {
+  clean: CleanState;
+}
+
+export interface PropertyReadinessInfo {
+  readiness: CleanReadiness;
+  atRisk: boolean;
+  overdueTurnovers: number;
+  openTurnovers: number;
+  nextGuest: string | null;
+  nextCheckInAt: string | null;
+  nextCheckInDate: string | null;
+  activeTaskId: string | null;
+  activeDueAt: string | null;
+  activeProgress: CleanProgress | null;
 }
 
 export interface MaintenanceTicket {
@@ -110,6 +204,10 @@ export interface DashboardData {
     upcomingCheckOuts: number;
     openCleaning: number;
     overdueCleaning: number;
+    awaitingInspection?: number;
+    guestReadyProperties?: number;
+    awaitingInspectionProperties?: number;
+    atRiskProperties?: number;
     openMaintenance: number;
     urgentMaintenance: number;
     revenueThisMonth: number;

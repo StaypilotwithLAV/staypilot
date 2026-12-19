@@ -1,6 +1,6 @@
 import type {
-  Booking, CleaningTask, DashboardData, InventoryItem, ListResponse, MaintenanceTicket,
-  Property, Settings, StaffMember, User,
+  Booking, CleanPhoto, CleanState, CleanTeam, CleaningTask, CleaningTaskDetail, DashboardData,
+  InventoryItem, ListResponse, MaintenanceTicket, Property, Settings, StaffMember, User,
 } from './types';
 
 export class ApiError extends Error {
@@ -78,9 +78,40 @@ export const api = {
   },
   cleaning: {
     list: () => request<ListResponse<CleaningTask>>('/cleaning').then((r) => r.items),
-    create: (body: Body) => request<{ item: CleaningTask }>('/cleaning', { method: 'POST', body }).then((r) => r.item),
-    update: (id: string, body: Body) => request<{ item: CleaningTask }>(`/cleaning/${id}`, { method: 'PATCH', body }).then((r) => r.item),
+    get: (id: string) => request<{ item: CleaningTaskDetail }>(`/cleaning/${id}`).then((r) => r.item),
+    create: (body: Body) => request<{ item: CleaningTaskDetail }>('/cleaning', { method: 'POST', body }).then((r) => r.item),
+    update: (id: string, body: Body) => request<{ item: CleaningTaskDetail }>(`/cleaning/${id}`, { method: 'PATCH', body }).then((r) => r.item),
     remove: (id: string) => request<{ ok: true }>(`/cleaning/${id}`, { method: 'DELETE' }),
+    toggleItem: (id: string, itemId: string, body: Body) =>
+      request<{ item: CleaningTaskDetail }>(`/cleaning/${id}/items/${itemId}`, { method: 'POST', body }).then((r) => r.item),
+    inspect: (id: string, body: Body) =>
+      request<{ item: CleaningTaskDetail }>(`/cleaning/${id}/inspection`, { method: 'POST', body }).then((r) => r.item),
+    removePhoto: (id: string, photoId: string) =>
+      request<{ ok: true; clean: CleanState }>(`/cleaning/${id}/photos/${photoId}`, { method: 'DELETE' }),
+    uploadPhoto: async (id: string, file: File, opts: { itemId?: string | null; caption?: string } = {}): Promise<{ item: CleanPhoto; clean: CleanState }> => {
+      const qs = new URLSearchParams();
+      if (opts.itemId) qs.set('itemId', opts.itemId);
+      if (opts.caption) qs.set('caption', opts.caption);
+      let res: Response;
+      try {
+        res = await fetch(`/api/cleaning/${id}/photos${qs.toString() ? `?${qs}` : ''}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': file.type || 'application/octet-stream' },
+          body: file,
+        });
+      } catch {
+        throw new ApiError(0, 'Unable to reach the StayPilot server. Check your connection and try again.');
+      }
+      const payload = await res.json().catch(() => null) as { error?: string; item?: CleanPhoto; clean?: CleanState } | null;
+      if (!res.ok) throw new ApiError(res.status, payload?.error || `Upload failed (${res.status})`);
+      return { item: payload!.item!, clean: payload!.clean! };
+    },
+    photoUrl: (photoId: string) => `/api/clean-photos/${photoId}`,
+  },
+  cleanTeams: {
+    list: () => request<ListResponse<CleanTeam>>('/clean-teams').then((r) => r.items),
+    create: (body: Body) => request<{ item: CleanTeam }>('/clean-teams', { method: 'POST', body }).then((r) => r.item),
   },
   maintenance: {
     list: () => request<ListResponse<MaintenanceTicket>>('/maintenance').then((r) => r.items),
