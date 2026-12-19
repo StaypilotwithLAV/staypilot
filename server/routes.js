@@ -523,46 +523,135 @@ function checkPropertyRef(db, propertyId, errors, field = 'propertyId') {
   if (propertyId && !findById(db.properties, propertyId)) errors[field] = 'Select an existing property';
 }
 
+/* StayPilot Clean™ — cleaning teams */
+
+router.get('/clean-teams', requireAuth, (req, res) => {
+  const db = getDb();
+  res.json({ items: db.cleanTeams || [] });
+});
+
+router.post('/clean-teams', requireAuth, (req, res) => {
+  const db = getDb();
+  const { out, errors, ok } = validate(req.body, {
+    name: { label: 'Team name', type: 'string', required: true, min: 2, max: 60 },
+    lead: { label: 'Team lead', type: 'string', required: true, min: 2, max: 80 },
+    members: { label: 'Members', type: 'string', max: 300 },
+  });
+  if (!ok) return fail(res, 400, 'Please check the form and try again.', errors);
+  if ((db.cleanTeams || []).some((t) => t.name.toLowerCase() === out.name.toLowerCase())) {
+    return fail(res, 400, 'Please check the form and try again.', { name: 'A team with this name already exists' });
+  }
+  const members = [out.lead, ...String(out.members || '').split(',').map((m) => m.trim()).filter(Boolean)]
+    .filter((m, i, arr) => m.length > 0 && arr.indexOf(m) === i);
+  const team = { id: newId('tm'), name: out.name, lead: out.lead, members, createdAt: new Date().toISOString() };
+  if (!Array.isArray(db.cleanTeams)) db.cleanTeams = [];
+  db.cleanTeams.push(team);
+  logActivity('cleaning', `Cleaning team created — ${team.name}`, req.user.name);
+  save();
+  return res.status(201).json({ item: team });
+});
+
+/* StayPilot Clean™ — cleaning tasks */
+
 router.get('/cleaning', requireAuth, (req, res) => {
   const db = getDb();
+  refreshTurnoverWindows(db);
   const items = db.cleaning
-    .map((t) => enrich(db, t))
-    .sort((a, b) => a.scheduledFor.localeCompare(b.scheduledFor));
+    .map((t) => cleanTaskView(db, t))
+    .sort((a, b) => String(a.dueAt).localeCompare(String(b.dueAt)));
   res.json({ items });
+});
+
+router.get('/cleaning/:id', requireAuth, (req, res) => {
+  const db = getDb();
+  const task = findById(db.cleaning, req.params.id);
+  if (!task) return fail(res, 404, 'Cleaning task not found.');
+  if (task.type === 'turnover') refreshTurnoverWindows(db);
+  return res.json({ item: cleanTaskView(db, task, { full: true }) });
 });
 
 router.post('/cleaning', requireAuth, (req, res) => {
   const db = getDb();
+  const raw = req.body && typeof req.body === 'object' ? req.body : {};
   const { out, errors, ok } = validate(req.body, cleaningSpec);
   checkPropertyRef(db, out.propertyId, errors);
+
+  let teamId = null;
+  if (raw.teamId !== undefined && raw.teamId !== null && raw.teamId !== '') {
+    if (typeof raw.teamId !== 'string' || !validCleanTeam(db, raw.teamId)) errors.teamId = 'Select an existing cleaning team';
+    else teamId = raw.teamId;
+  }
+  if (teamId && out.assignee) errors.assignee = 'Assign either a cleaning team or an individual cleaner, not both';
   if (!ok || Object.keys(errors).length) return fail(res, 400, 'Please check the form and try again.', errors);
 
   const task = {
     id: newId('cln'), ...out,
-    bookingId: out.bookingId || null, assignee: out.assignee || '', notes: out.notes || '',
-    createdAt: new Date().toISOString(),
+    bookingId: out.bookingId || null, assignee: out.assignee || '', teamId,
+    notes: out.notes || '', createdAt: new Date().toISOString(),
   };
+  attachCleanToTask(db, task);
   db.cleaning.push(task);
+  if (task.type === 'turnover') refreshTurnoverWindows(db);
   logActivity('cleaning', `Cleaning task created — ${propertyName(db, task.propertyId)}`, req.user.name);
   save();
-  return res.status(201).json({ item: enrich(db, task) });
+  return res.status(201).json({ item: cleanTaskView(db, task, { full: true }) });
 });
 
 router.patch('/cleaning/:id', requireAuth, (req, res) => {
   const db = getDb();
   const task = findById(db.cleaning, req.params.id);
   if (!task) return fail(res, 404, 'Cleaning task not found.');
+  attachCleanToTask(db, task);
+  const snapshot = structuredClone(task);
 
+  const raw = req.body && typeof req.body === 'object' ? req.body : {};
   const { out, errors, ok } = validate(req.body, optional(cleaningSpec));
   checkPropertyRef(db, out.propertyId, errors);
+
+  const hasTeam = 'teamId' in raw && raw.teamId !== null && raw.teamId !== '' && raw.teamId !== undefined;
+  const hasAssignee = 'assignee' in raw && typeof raw.assignee === 'string' && raw.assignee.trim().length > 0;
+  if (hasTeam && hasAssignee) errors.assignee = 'Assign either a cleaning team or an individual cleaner, not both';
+  if (hasTeam && (typeof raw.teamId !== 'string' || !validCleanTeam(db, raw.teamId))) errors.teamId = 'Select an existing cleaning team';
   if (!ok || Object.keys(errors).length) return fail(res, 400, 'Please check the form and try again.', errors);
 
-  Object.assign(task, out);
-  if (out.status === 'done') logActivity('cleaning', `Cleaning completed — ${propertyName(db, task.propertyId)}`, out.assignee || req.user.name);
+  const patch = { ...out };
+  if ('teamId' in raw) patch.teamId = hasTeam ? raw.teamId : null;
+  if ('assignee' in raw) patch.assignee = hasAssignee ? String(raw.assignee).trim() : '';
+  if (hasTeam) patch.assignee = '';
+  if (hasAssignee) patch.teamId = null;
+
+  const needsRebuild = (patch.propertyId && patch.propertyId !== task.propertyId) || (patch.type && patch.type !== task.type);
+  const prevStatus = task.status;
+  Object.assign(task, patch);
+  if (needsRebuild) {
+    delete task.clean;
+    if (prevStatus === 'done') task.status = 'todo';
+  }
+  attachCleanToTask(db, task);
+  if (task.type === 'turnover') refreshTurnoverWindows(db);
+  else if (patch.scheduledFor) task.clean.dueAt = task.scheduledFor;
+
+  if (patch.status === 'done' && task.clean.readiness !== 'guest_ready') {
+    if (!allItemsDone(task.clean)) {
+      const remaining = task.clean.checklist.filter((i) => !i.done).length;
+      for (const k of Object.keys(task)) delete task[k];
+      Object.assign(task, snapshot);
+      return fail(res, 400, 'Complete every checklist item before marking this task done.', {
+        status: `Checklist is ${remaining} item${remaining === 1 ? '' : 's'} short of guest ready.`,
+      });
+    }
+    passInspection(task, req.user.name, 'Signed off as task status set to done.');
+    task.status = 'done';
+  } else if (patch.status && patch.status !== 'done' && task.clean.readiness === 'guest_ready') {
+    openForWork(task);
+    task.status = patch.status;
+  }
+
+  if (out.status === 'done') logActivity('cleaning', `Cleaning completed — ${propertyName(db, task.propertyId)} is Guest ready`, req.user.name);
   else if (out.status) logActivity('cleaning', `Cleaning task marked ${out.status.replace('_', ' ')} — ${propertyName(db, task.propertyId)}`, req.user.name);
   else logActivity('cleaning', `Cleaning task updated — ${propertyName(db, task.propertyId)}`, req.user.name);
   save();
-  return res.json({ item: enrich(db, task) });
+  return res.json({ item: cleanTaskView(db, task, { full: true }) });
 });
 
 router.delete('/cleaning/:id', requireAuth, (req, res) => {
@@ -570,9 +659,153 @@ router.delete('/cleaning/:id', requireAuth, (req, res) => {
   const task = findById(db.cleaning, req.params.id);
   if (!task) return fail(res, 404, 'Cleaning task not found.');
   db.cleaning = db.cleaning.filter((t) => t.id !== task.id);
+  refreshTurnoverWindows(db);
   logActivity('cleaning', `Cleaning task removed — ${propertyName(db, task.propertyId)}`, req.user.name);
   save();
   return res.json({ ok: true });
+});
+
+/* StayPilot Clean™ — checklist items */
+
+router.post('/cleaning/:id/items/:itemId', requireAuth, (req, res) => {
+  const db = getDb();
+  const task = findById(db.cleaning, req.params.id);
+  if (!task) return fail(res, 404, 'Cleaning task not found.');
+  attachCleanToTask(db, task);
+  const clean = task.clean;
+  if (clean.readiness === 'guest_ready' || task.status === 'done') {
+    return fail(res, 409, 'Reopen the task before editing the checklist.');
+  }
+  const item = clean.checklist.find((i) => i.id === req.params.itemId);
+  if (!item) return fail(res, 404, 'Checklist item not found.');
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const nextDone = typeof body.done === 'boolean' ? body.done : !item.done;
+  item.done = nextDone;
+  item.doneAt = nextDone ? new Date().toISOString() : null;
+  item.doneBy = nextDone ? req.user.name : '';
+
+  const completed = syncReadinessFromChecklist(task, req.user.name);
+  if (completed) {
+    logActivity('cleaning', `Checklist complete — awaiting inspection at ${propertyName(db, task.propertyId)}`, req.user.name);
+  }
+  save();
+  return res.json({ item: cleanTaskView(db, task, { full: true }) });
+});
+
+/* StayPilot Clean™ — final quality inspection */
+
+router.post('/cleaning/:id/inspection', requireAuth, (req, res) => {
+  const db = getDb();
+  const task = findById(db.cleaning, req.params.id);
+  if (!task) return fail(res, 404, 'Cleaning task not found.');
+  attachCleanToTask(db, task);
+
+  const { out, errors, ok } = validate(req.body, {
+    result: { label: 'Inspection result', type: 'enum', required: true, values: ['pass', 'fail'] },
+    notes: { label: 'Inspection notes', type: 'string', max: 600 },
+  });
+  if (!ok) return fail(res, 400, 'Please check the form and try again.', errors);
+  if (task.clean.readiness === 'guest_ready') return fail(res, 409, 'Reopen the task before recording another inspection.');
+
+  if (out.result === 'pass') {
+    const remaining = task.clean.checklist.filter((i) => !i.done).length;
+    if (remaining > 0) {
+      return fail(res, 400, `Complete the checklist before passing inspection (${remaining} item${remaining === 1 ? '' : 's'} remaining).`, {
+        checklist: `${remaining} checklist item${remaining === 1 ? '' : 's'} still open.`,
+      });
+    }
+    passInspection(task, req.user.name, out.notes || 'Quality inspection passed.');
+    logActivity('cleaning', `Inspection passed — ${propertyName(db, task.propertyId)} is Guest ready`, req.user.name);
+  } else {
+    if (!out.notes || out.notes.trim().length < 3) {
+      return fail(res, 400, 'Please check the form and try again.', { notes: 'Add a short note so the cleaner knows what to fix' });
+    }
+    failInspection(task, req.user.name, out.notes);
+    logActivity('cleaning', `Inspection failed — ${propertyName(db, task.propertyId)} returned to cleaners`, req.user.name);
+  }
+  if (task.type === 'turnover') refreshTurnoverWindows(db);
+  save();
+  return res.json({ item: cleanTaskView(db, task, { full: true }) });
+});
+
+/* StayPilot Clean™ — photo evidence (stored on disk, served only to signed-in users) */
+
+const photoParser = express.raw({ type: 'image/*', limit: MAX_PHOTO_BYTES });
+
+function handlePhotoUpload(req, res) {
+  const db = getDb();
+  const task = findById(db.cleaning, req.params.id);
+  if (!task) return fail(res, 404, 'Cleaning task not found.');
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const mime = ['image/png', 'image/jpeg', 'image/webp'].includes(contentType) ? contentType : null;
+  if (!mime) return fail(res, 415, 'Upload a PNG, JPEG or WebP image.');
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || buf.length === 0) return fail(res, 415, 'Upload a PNG, JPEG or WebP image.');
+  if (buf.length > MAX_PHOTO_BYTES) return fail(res, 413, 'Photo must be 5 MB or smaller.');
+  if (detectImageMime(buf) !== mime) return fail(res, 415, 'File content does not match a valid PNG, JPEG or WebP image.');
+
+  attachCleanToTask(db, task);
+  const clean = task.clean;
+  if (task.status === 'done' || clean.readiness === 'guest_ready') return fail(res, 409, 'Reopen the task before adding photo evidence.');
+  if (totalPhotos(clean) >= MAX_PHOTOS_PER_TASK) return fail(res, 400, `A task can hold up to ${MAX_PHOTOS_PER_TASK} evidence photos.`);
+
+  const itemId = typeof req.query.itemId === 'string' && req.query.itemId ? req.query.itemId : null;
+  if (itemId && !clean.checklist.some((i) => i.id === itemId)) return fail(res, 400, 'Checklist item not found.');
+  const caption = typeof req.query.caption === 'string' ? req.query.caption.trim().slice(0, 140) : '';
+  const photo = {
+    id: newId('pho'), itemId, caption, mime, size: buf.length,
+    uploadedBy: req.user.name, uploadedAt: new Date().toISOString(),
+  };
+  try {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    fs.writeFileSync(path.join(uploadsDir, `${photo.id}.${mimeExt(mime)}`), buf);
+  } catch {
+    return fail(res, 500, 'Photo storage is unavailable.');
+  }
+  addPhotoToClean(clean, photo);
+  logActivity('cleaning', `Photo evidence added — ${propertyName(db, task.propertyId)}`, req.user.name);
+  save();
+  return res.status(201).json({ item: photo, clean: fullClean(clean) });
+}
+
+router.post('/cleaning/:id/photos', requireAuth, (req, res) => {
+  photoParser(req, res, (err) => {
+    if (err) {
+      if (err.type === 'entity.too.large' || err.status === 413) return fail(res, 413, 'Photo must be 5 MB or smaller.');
+      return fail(res, 400, 'Could not read the photo upload.');
+    }
+    return handlePhotoUpload(req, res);
+  });
+});
+
+router.get('/clean-photos/:photoId', requireAuth, (req, res) => {
+  const db = getDb();
+  const id = String(req.params.photoId);
+  if (!/^pho_[a-f0-9]{10}$/.test(id)) return fail(res, 404, 'Photo not found.');
+  const found = findPhoto(db, id);
+  if (!found) return fail(res, 404, 'Photo not found.');
+  const file = path.join(uploadsDir, `${found.photo.id}.${mimeExt(found.photo.mime)}`);
+  if (!fs.existsSync(file)) return fail(res, 404, 'Photo file is no longer available.');
+  res.setHeader('Content-Type', found.photo.mime);
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.setHeader('Content-Disposition', 'inline');
+  return res.send(fs.readFileSync(file));
+});
+
+router.delete('/cleaning/:id/photos/:photoId', requireAuth, (req, res) => {
+  const db = getDb();
+  const task = findById(db.cleaning, req.params.id);
+  if (!task) return fail(res, 404, 'Cleaning task not found.');
+  attachCleanToTask(db, task);
+  const removed = removePhotoFromClean(task.clean, String(req.params.photoId));
+  if (!removed) return fail(res, 404, 'Photo not found.');
+  try {
+    fs.unlinkSync(path.join(uploadsDir, `${removed.id}.${mimeExt(removed.mime)}`));
+  } catch { /* file already gone */ }
+  logActivity('cleaning', `Photo evidence removed — ${propertyName(db, task.propertyId)}`, req.user.name);
+  save();
+  return res.json({ ok: true, clean: fullClean(task.clean) });
 });
 
 /* ------------------------------- maintenance ------------------------------- */
