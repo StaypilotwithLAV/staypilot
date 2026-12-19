@@ -45,18 +45,6 @@ export const CLEANING_STATUS: Record<string, string> = {
   done: 'Done',
 };
 
-export const CLEAN_READINESS: Record<string, string> = {
-  not_ready: 'Not ready',
-  awaiting_inspection: 'Awaiting inspection',
-  guest_ready: 'Guest ready',
-};
-
-export const INSPECTION_STATUS: Record<string, string> = {
-  pending: 'Pending',
-  passed: 'Passed',
-  failed: 'Failed',
-};
-
 export const MAINTENANCE_CATEGORIES: Record<string, string> = {
   plumbing: 'Plumbing',
   electrical: 'Electrical',
@@ -122,12 +110,6 @@ export const bookingStatusTone = (s: string): Tone =>
 
 export const cleaningStatusTone = (s: string): Tone =>
   s === 'done' ? 'green' : s === 'in_progress' ? 'teal' : s === 'blocked' ? 'rose' : 'slate';
-
-export const readinessTone = (s: string): Tone =>
-  s === 'guest_ready' ? 'green' : s === 'awaiting_inspection' ? 'violet' : 'amber';
-
-export const inspectionTone = (s: string): Tone =>
-  s === 'passed' ? 'green' : s === 'failed' ? 'rose' : 'slate';
 
 export const maintenanceStatusTone = (s: string): Tone =>
   s === 'resolved' ? 'green' : s === 'in_progress' ? 'teal' : s === 'scheduled' ? 'violet' : 'amber';
