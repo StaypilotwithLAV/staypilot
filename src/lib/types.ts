@@ -68,8 +68,7 @@ export interface CleanChecklistItem {
   id: string;
   zone: string;
   zoneLabel: string;
-  area: string;
-  title: string;
+  label: string;
   instruction: string;
   done: boolean;
   doneAt: string | null;

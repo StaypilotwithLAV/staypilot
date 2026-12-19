@@ -214,8 +214,9 @@ export default function CleanDetailModal({
           : 'Inspection failed — returned to the cleaning queue.',
       );
     } catch (err) {
-      if (err instanceof ApiError && err.fields?.checklist) toast.error(err.fields.checklist);
-      else toast.error(errorMessage(err));
+      if (err instanceof ApiError && (err.fields?.checklist || err.fields?.notes)) {
+        toast.error(err.fields.checklist || err.fields.notes || errorMessage(err));
+      } else toast.error(errorMessage(err));
     } finally {
       setInspectionBusy(null);
     }
@@ -435,7 +436,7 @@ export default function CleanDetailModal({
                   const complete = z.total > 0 && z.done === z.total;
                   return (
                     <span
-                      key={z.id}
+                      key={`${z.id}|${z.label}`}
                       className={cn(
                         'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold ring-1 ring-inset',
                         complete ? 'bg-emerald-50 text-emerald-700 ring-emerald-600/15' : z.done > 0 ? 'bg-teal-50 text-teal-700 ring-teal-600/15' : 'bg-slate-100 text-slate-600 ring-slate-500/15',
@@ -459,11 +460,11 @@ export default function CleanDetailModal({
               </div>
 
               {zones.map((zone) => {
-                const items = clean.checklist.filter((i) => i.zone === zone.id);
+                const items = clean.checklist.filter((i) => i.zone === zone.id && i.zoneLabel === zone.label);
                 if (items.length === 0) return null;
                 const complete = zone.total > 0 && zone.done === zone.total;
                 return (
-                  <div key={zone.id} className="overflow-hidden rounded-2xl border border-slate-200">
+                  <div key={`${zone.id}|${zone.label}`} className="overflow-hidden rounded-2xl border border-slate-200">
                     <div className={cn(
                       'flex items-center justify-between gap-3 border-b px-4 py-3',
                       complete ? 'border-emerald-100 bg-emerald-50/60' : 'border-slate-100 bg-slate-50/70',
@@ -488,17 +489,16 @@ export default function CleanDetailModal({
                                 checked={item.done}
                                 disabled={!canEdit || busyItem !== null}
                                 onChange={() => void toggleItem(item)}
-                                aria-label={`Mark "${item.title}" as ${item.done ? 'not done' : 'done'}`}
+                                aria-label={`Mark "${item.label}" as ${item.done ? 'not done' : 'done'}`}
                                 className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer rounded border-slate-300 text-teal-600 accent-teal-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600 disabled:cursor-not-allowed"
                               />
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
                                   <p className={cn('text-sm font-semibold', item.done ? 'text-slate-500 line-through decoration-slate-300' : 'text-navy-900')}>
-                                    {item.title}
+                                    {item.label}
                                   </p>
                                   {itemBusy && <Spinner className="h-3.5 w-3.5 text-teal-600" />}
                                 </div>
-                                <p className="mt-0.5 text-[11px] font-medium text-slate-400">{item.area}</p>
                                 <p className="mt-1 text-xs leading-relaxed text-slate-600">{item.instruction}</p>
 
                                 {item.done && (item.doneBy || item.doneAt) && (
