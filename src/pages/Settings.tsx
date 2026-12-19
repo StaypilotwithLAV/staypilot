@@ -83,7 +83,7 @@ export default function Settings() {
     setSettingsError(null);
     setSettingsErrors({});
     try {
-      const saved = await api.settings.update(draft);
+      const saved = await api.settings.update({ ...draft });
       setDraft(saved);
       toast.success('Workspace settings saved.');
       await reload(true);
