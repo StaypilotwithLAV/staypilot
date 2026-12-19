@@ -250,7 +250,7 @@ try {
       uploadCheck = { status: uploadRes.status, json: uploadJson };
       photoId = uploadJson?.item?.id || '';
       const uploadedItem = uploadJson?.clean?.checklist?.find((i) => i.id === firstItem.id);
-      check('optional photo evidence uploads against a checklist item', uploadRes.status === 201 && !!photoId && uploadJson?.clean?.photos?.length === 1 && uploadedItem?.photos?.length === 1, `status ${uploadRes.status}`);
+      check('optional photo evidence uploads against a checklist item', uploadRes.status === 201 && !!photoId && uploadedItem?.photos?.length === 1 && uploadedItem.photos[0]?.id === photoId, `status ${uploadRes.status}`);
     } else {
       check('optional photo evidence uploads against a checklist item', false, 'no checklist item');
     }
@@ -262,7 +262,8 @@ try {
       check('photo evidence is served only to signed-in users', unauthPhoto.status === 401 && photoRes.status === 200 && photoRes.headers.get('content-type') === 'image/png' && photoBuf.length === pngBytes.length, `unauth=${unauthPhoto.status} auth=${photoRes.status}`);
 
       const delPhoto = await api(`/api/cleaning/${taskId}/photos/${photoId}`, { method: 'DELETE' });
-      check('photo evidence can be removed', delPhoto.status === 200 && delPhoto.json?.clean?.photos?.length === 0, `status ${delPhoto.status}`);
+      const itemAfterDelete = delPhoto.json?.clean?.checklist?.find((i) => i.id === firstItem?.id);
+      check('photo evidence can be removed', delPhoto.status === 200 && itemAfterDelete?.photos?.length === 0, `status ${delPhoto.status}`);
     }
 
     const failNoNote = await api(`/api/cleaning/${taskId}/inspection`, { method: 'POST', body: { result: 'fail' } });
@@ -282,9 +283,15 @@ try {
     const passedInspection = await api(`/api/cleaning/${taskId}/inspection`, { method: 'POST', body: { result: 'pass', notes: 'Smoke inspection passed.' } });
     check('final quality inspection marks the property Guest ready', passedInspection.status === 200 && passedInspection.json?.item?.clean?.readiness === 'guest_ready' && passedInspection.json?.item?.clean?.inspection?.status === 'passed' && passedInspection.json?.item?.status === 'done', `status ${passedInspection.status}`);
 
+    const otherTasksBefore = await api('/api/cleaning');
+    const otherOpen = (otherTasksBefore.json?.items || []).filter((t) => t.propertyId === propId && t.id !== taskId);
+    const propsBlocked = await api('/api/properties');
+    const blockedProp = (propsBlocked.json?.items || []).find((p) => p.id === propId);
+    check('property stays Not ready while another turnover is still open', otherOpen.length > 0 && blockedProp?.readiness?.readiness === 'not_ready' && blockedProp.readiness.openTurnovers >= 1, `open=${blockedProp?.readiness?.openTurnovers}`);
+    for (const t of otherOpen) await api(`/api/cleaning/${t.id}`, { method: 'DELETE' });
     const propsReady = await api('/api/properties');
     const readyProp = (propsReady.json?.items || []).find((p) => p.id === propId);
-    check('property readiness reflects Guest ready after inspection', propsReady.status === 200 && readyProp?.readiness?.readiness === 'guest_ready', `readiness=${readyProp?.readiness?.readiness}`);
+    check('property readiness reflects Guest ready after inspection', propsReady.status === 200 && readyProp?.readiness?.readiness === 'guest_ready' && readyProp.readiness.openTurnovers === 0, `readiness=${readyProp?.readiness?.readiness}`);
 
     const lockedToggle = await api(`/api/cleaning/${taskId}/items/${checklist[0].id}`, { method: 'POST', body: { done: false } });
     check('guest ready tasks are locked until reopened', lockedToggle.status === 409, `status ${lockedToggle.status}`);
